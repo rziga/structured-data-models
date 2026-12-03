@@ -10,6 +10,7 @@ from sdm.models.causilov1_5.block import (
     BoundedQASSMax,
     CausiloV1_5TransformerBlock,
 )
+from sdm.nn import InducedTransformerBlock
 from sdm.testing import withCUDA
 
 
@@ -76,8 +77,10 @@ def _transformer_block(
     query_scaling: bool,
     mlp: bool,
     device: torch.device,
+    shift: float = 0.0,
 ) -> CausiloV1_5TransformerBlock:
-    # Six channels in two heads; weights as in the upstream reference.
+    # Six channels in two heads; weights as in the upstream reference, with
+    # every offset moved by `shift`.
     module = CausiloV1_5TransformerBlock(
         channels=6,
         num_heads=2,
@@ -115,6 +118,9 @@ def _transformer_block(
             "mlp.1.down_lin.bias": (2.8, 0.1),
             "mlp.0.weight": (2.9, 1.0),
         }
+    spec = {
+        name: (offset + shift, scale) for name, (offset, scale) in spec.items()
+    }
     _fill_parameters(module, spec)
     return module.to(device)
 
@@ -287,3 +293,85 @@ def test_transformer_block_without_mlp(device: torch.device) -> None:
         ]
     )
     torch.testing.assert_close(out, expected.to(device))
+
+
+@withCUDA
+def test_column_layer(device: torch.device) -> None:
+    # Reference: `causilo.v1_5.nn.column.ColumnLayer` with `context_rows=4`.
+    module = InducedTransformerBlock(
+        channels=6,
+        num_inducing_points=7,
+        inducing_block=_transformer_block(
+            query_scaling=True,
+            mlp=True,
+            device=device,
+        ),
+        output_block=_transformer_block(
+            query_scaling=False,
+            mlp=True,
+            device=device,
+            shift=3.0,
+        ),
+        device=device,
+    )
+    with torch.no_grad():
+        module.inducing_points.copy_(_distinct_values(7, 6, offset=6.5))
+    rows = _distinct_values(5, 6, offset=3.1, scale=1.5).to(device)
+
+    out = module(rows, key_value=rows[:4])
+
+    expected = torch.tensor(
+        [
+            [
+                0.41548607,
+                -1.1323143,
+                -1.0871005,
+                -1.0054302,
+                -1.4338946,
+                -1.6401134,
+            ],
+            [
+                -1.1334887,
+                -1.1087824,
+                -0.48770621,
+                0.29579812,
+                0.88295633,
+                1.1219684,
+            ],
+            [
+                1.4225208,
+                1.3927797,
+                1.1354274,
+                1.1435617,
+                0.71275103,
+                -0.036007393,
+            ],
+            [
+                -0.26512104,
+                -1.5364625,
+                -1.3661134,
+                -1.2973293,
+                -1.4197779,
+                -1.2810807,
+            ],
+            [
+                -0.14627486,
+                -0.46754742,
+                -0.71813059,
+                1.3653357,
+                1.66471,
+                0.60132092,
+            ],
+        ]
+    )
+    torch.testing.assert_close(out, expected.to(device))
+
+    # Keys and values recorded from the context reproduce the query rows.
+    with torch.no_grad():
+        _, key_value = module(
+            rows[:4],
+            key_value=rows[:4],
+            return_key_value=True,
+        )
+        replayed = module(rows[4:], key_value=key_value)
+    torch.testing.assert_close(replayed, out[4:])
