@@ -16,46 +16,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# ruff: noqa: D101
+
 import math
+from typing import Any
 
 import torch
 from torch import Tensor
+from torch.nn import Sequential
 
-from sdm.nn import QASSMax
+from sdm.nn import QASSMax, QueryScaling, RMSNorm, SwiGLU, TransformerBlock
 
 
 # TODO: This would be clearer as an option of `sdm.nn.QASSMax`, which only
 # differs in how it turns the scale and gate MLP outputs into gains.
 class BoundedQASSMax(QASSMax):
-    r"""Query-Aware Scalable SoftMax (:class:`~sdm.nn.QASSMax`) with bounded
-    gains, as used in Causilo 1.5.
-
-    For a query tensor :math:`q` and key length :math:`n`, this module returns
-    a scaled query
-
-    .. math::
-
-        \tilde{q}_{hi} = q_{hi} \cdot
-          b_{L_s}\left(
-            \mathrm{MLP}_{\mathrm{base}}(\log(\max(n, 1)))_{hi}
-          \right)
-          \cdot b_{L_g}\left(\mathrm{MLP}_{\mathrm{gate}}(q_h)_i\right),
-
-    where :math:`b_L(x) = \exp(\log L \cdot \tanh(x / \log L))` bounds a gain
-    to :math:`(1 / L, L)`, with :math:`L_s` the ``scale_limit`` and
-    :math:`L_g` the ``gate_limit``. The MLPs are those of
-    :class:`~sdm.nn.QASSMax`.
-
-    Args:
-        channels: The number of channels per attention head.
-        num_heads: The number of query attention heads.
-        hidden_channels: The hidden width of the scale and gate MLPs.
-        scale_limit: The bound of the length-dependent scale.
-        gate_limit: The bound of the query-dependent gate.
-        device: The device.
-        dtype: The dtype.
-    """  # noqa: D205
-
     def __init__(
         self,
         channels: int,
@@ -99,3 +74,39 @@ class BoundedQASSMax(QASSMax):
     def _bound(x: Tensor, limit: float) -> Tensor:
         radius = math.log(limit)
         return (radius * (x.float() / radius).tanh()).exp().to(x.dtype)
+
+
+class CausiloV1_5TransformerBlock(TransformerBlock):
+    def __init__(
+        self,
+        channels: int,
+        num_heads: int,
+        query_scaling: QueryScaling | None,
+        mlp: bool = True,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        factory_kwargs: dict[str, Any] = {"device": device, "dtype": dtype}
+
+        norm = RMSNorm(channels, eps=1e-5, **factory_kwargs)
+        head_norm = RMSNorm(
+            channels // num_heads,
+            eps=torch.finfo(torch.float32).eps,
+            elementwise_affine=False,
+        )
+        super().__init__(
+            channels=channels,
+            num_query_heads=num_heads,
+            mlp=Sequential(
+                RMSNorm(channels, eps=1e-5, **factory_kwargs),
+                SwiGLU(channels, 2 * channels, **factory_kwargs),
+            )
+            if mlp
+            else None,
+            query_norm=norm,
+            key_value_norm=norm,
+            query_transform=head_norm,
+            key_transform=head_norm,
+            query_scaling=query_scaling,
+            **factory_kwargs,
+        )

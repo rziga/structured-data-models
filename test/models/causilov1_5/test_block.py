@@ -6,7 +6,10 @@ import math
 import torch
 from torch import Tensor
 
-from sdm.models.causilov1_5.block import BoundedQASSMax
+from sdm.models.causilov1_5.block import (
+    BoundedQASSMax,
+    CausiloV1_5TransformerBlock,
+)
 from sdm.testing import withCUDA
 
 
@@ -63,6 +66,223 @@ def test_bounded_qassmax(device: torch.device) -> None:
                 [-4.3144436, -1.1227591, -0.056403067, 0.090595312],
                 [2.6415482, 2.9467838, 0.32449958, 0.28472206],
                 [2.4385812, 2.691726, 0.18613411, 0.003353178],
+            ],
+        ]
+    )
+    torch.testing.assert_close(out, expected.to(device))
+
+
+def _transformer_block(
+    query_scaling: bool,
+    mlp: bool,
+    device: torch.device,
+) -> CausiloV1_5TransformerBlock:
+    # Six channels in two heads; weights as in the upstream reference.
+    module = CausiloV1_5TransformerBlock(
+        channels=6,
+        num_heads=2,
+        query_scaling=BoundedQASSMax(channels=3, num_heads=2)
+        if query_scaling
+        else None,
+        mlp=mlp,
+        device=device,
+    )
+    spec = {
+        "attn.qkv_lin.weight": (1.0, 0.5),
+        "attn.qkv_lin.bias": (1.1, 0.1),
+        "attn.out_lin.weight": (1.2, 0.4),
+        "attn.out_lin.bias": (1.3, 0.1),
+        "query_norm.weight": (1.4, 1.0),
+    }
+    if query_scaling:
+        spec |= {
+            "attn.sdpa.query_scaling.scale.0.weight": (1.5, 0.5),
+            "attn.sdpa.query_scaling.scale.0.bias": (1.6, 0.3),
+            "attn.sdpa.query_scaling.scale.2.weight": (1.7, 0.05),
+            "attn.sdpa.query_scaling.scale.2.bias": (1.8, 0.1),
+            "attn.sdpa.query_scaling.gate.0.weight": (1.9, 0.4),
+            "attn.sdpa.query_scaling.gate.0.bias": (2.0, 0.2),
+            "attn.sdpa.query_scaling.gate.2.weight": (2.1, 0.05),
+            "attn.sdpa.query_scaling.gate.2.bias": (2.2, 0.05),
+        }
+    if mlp:
+        spec |= {
+            "mlp.1.up_lin.weight": (2.3, 0.4),
+            "mlp.1.up_lin.bias": (2.4, 0.1),
+            "mlp.1.gate_lin.weight": (2.5, 0.4),
+            "mlp.1.gate_lin.bias": (2.6, 0.1),
+            "mlp.1.down_lin.weight": (2.7, 0.3),
+            "mlp.1.down_lin.bias": (2.8, 0.1),
+            "mlp.0.weight": (2.9, 1.0),
+        }
+    _fill_parameters(module, spec)
+    return module.to(device)
+
+
+@withCUDA
+def test_transformer_block_context_rows(device: torch.device) -> None:
+    # Reference: `causilo.v1_5.nn.layers.attention.AttentionLayer` with
+    # `scale_query=True` and `context_rows=4`.
+    module = _transformer_block(query_scaling=True, mlp=True, device=device)
+    rows = _distinct_values(5, 6, offset=3.1, scale=1.5).to(device)
+
+    out = module(rows, key_value=rows[:4])
+
+    expected = torch.tensor(
+        [
+            [
+                -0.24981371,
+                -0.13374844,
+                -0.6515137,
+                -1.5890114,
+                -1.7643255,
+                -1.162674,
+            ],
+            [
+                -1.3598704,
+                -0.54984802,
+                -0.16793835,
+                0.066174626,
+                0.57028115,
+                1.2721798,
+            ],
+            [
+                1.1646962,
+                1.3577013,
+                2.1191099,
+                0.56664306,
+                0.31638667,
+                0.61499786,
+            ],
+            [
+                -0.76806939,
+                -0.61290324,
+                -1.0474809,
+                -1.7555416,
+                -1.6905546,
+                -0.96082115,
+            ],
+            [
+                -1.6021458,
+                -0.10536899,
+                1.1751511,
+                -0.051990211,
+                0.82968581,
+                2.2598205,
+            ],
+        ]
+    )
+    torch.testing.assert_close(out, expected.to(device))
+
+
+@withCUDA
+def test_transformer_block_without_query_scaling(device: torch.device) -> None:
+    # Reference: `causilo.v1_5.nn.layers.attention.AttentionLayer` with
+    # `scale_query=False` and a separate context.
+    module = _transformer_block(query_scaling=False, mlp=True, device=device)
+    rows = _distinct_values(5, 6, offset=3.1, scale=1.5).to(device)
+    context = _distinct_values(4, 6, offset=4.2, scale=1.5).to(device)
+
+    out = module(rows, key_value=context)
+
+    expected = torch.tensor(
+        [
+            [
+                -0.17352685,
+                -0.060472459,
+                -0.82532346,
+                -1.459594,
+                -1.7340558,
+                -1.3281918,
+            ],
+            [
+                -1.294415,
+                -0.50919849,
+                -0.28470221,
+                0.16441351,
+                0.57165563,
+                1.1727452,
+            ],
+            [
+                1.3101652,
+                1.5067348,
+                1.7898271,
+                0.80029553,
+                0.37508944,
+                0.31939965,
+            ],
+            [
+                -0.70081431,
+                -0.5352385,
+                -1.2140884,
+                -1.6330745,
+                -1.665868,
+                -1.1151342,
+            ],
+            [
+                -1.5169716,
+                -0.12111697,
+                1.1175622,
+                0.054702163,
+                0.73826021,
+                2.2531257,
+            ],
+        ]
+    )
+    torch.testing.assert_close(out, expected.to(device))
+
+
+@withCUDA
+def test_transformer_block_without_mlp(device: torch.device) -> None:
+    # Reference: the attention step of `causilo.v1_5.nn.row.RowLayer`,
+    # `rows + attention(norm(rows), norm(context))`.
+    module = _transformer_block(query_scaling=True, mlp=False, device=device)
+    rows = _distinct_values(5, 6, offset=3.1, scale=1.5).to(device)
+    context = _distinct_values(4, 6, offset=4.2, scale=1.5).to(device)
+
+    out = module(rows, key_value=context)
+
+    expected = torch.tensor(
+        [
+            [
+                0.33031669,
+                -0.22116968,
+                -1.2441308,
+                -0.96502352,
+                -1.4246346,
+                -1.7739989,
+            ],
+            [
+                -0.98905909,
+                -0.57809824,
+                -0.58346575,
+                0.53722101,
+                0.81373388,
+                0.86580652,
+            ],
+            [
+                1.4571173,
+                1.4824781,
+                1.6596825,
+                0.983482,
+                0.58193523,
+                0.23737392,
+            ],
+            [
+                -0.22693175,
+                -0.70971298,
+                -1.5977166,
+                -1.140283,
+                -1.3925521,
+                -1.5408312,
+            ],
+            [
+                -0.88569081,
+                -0.29093668,
+                0.55348647,
+                0.60141718,
+                1.2301233,
+                1.6132811,
             ],
         ]
     )
