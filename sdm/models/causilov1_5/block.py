@@ -110,3 +110,31 @@ class CausiloV1_5TransformerBlock(TransformerBlock):
             query_scaling=query_scaling,
             **factory_kwargs,
         )
+
+    def peak_bytes_per_example(
+        self,
+        element_size: int,
+        query_length: int,
+        key_value_length: int | None = None,
+    ) -> int:
+        r""":meta private:"""  # noqa: D415
+        # TODO: Measure on a GPU with the benchmark below. Scaled down from
+        # `TabFMTransformerBlock`, whose SwiGLU is twice as wide.
+        length = max(query_length, key_value_length or 0)
+        return 9 * length * element_size * self.attn.q_dim
+
+
+if __name__ == "__main__":
+    from sdm.testing.memory import benchmark_transformer_block_memory_peak
+
+    benchmark_transformer_block_memory_peak(
+        block=lambda channels, num_heads: CausiloV1_5TransformerBlock(
+            channels=channels,
+            num_heads=num_heads,
+            query_scaling=BoundedQASSMax(
+                channels=channels // num_heads,
+                num_heads=num_heads,
+            ),
+        ),
+        channels_and_heads=[(256, 4), (256, 8), (1024, 8)],
+    )

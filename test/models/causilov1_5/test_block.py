@@ -375,3 +375,55 @@ def test_column_layer(device: torch.device) -> None:
         )
         replayed = module(rows[4:], key_value=key_value)
     torch.testing.assert_close(replayed, out[4:])
+
+
+@withCUDA
+def test_transformer_block_chunks(device: torch.device) -> None:
+    # Chunks of the leading axes give the same rows as a single pass.
+    module = _transformer_block(query_scaling=True, mlp=True, device=device)
+    rows = _distinct_values(3, 5, 6, offset=3.1, scale=1.5).to(device)
+
+    with torch.no_grad():
+        expected = module(rows, key_value=rows[..., :4, :])
+        out = module(rows, key_value=rows[..., :4, :], batch_size_limit=1)
+
+    torch.testing.assert_close(out, expected)
+
+
+@withCUDA
+def test_column_layer_chunks(device: torch.device) -> None:
+    # Chunks of the columns give the same rows and recorded keys and values.
+    module = InducedTransformerBlock(
+        channels=6,
+        num_inducing_points=7,
+        inducing_block=_transformer_block(
+            query_scaling=True,
+            mlp=True,
+            device=device,
+        ),
+        output_block=_transformer_block(
+            query_scaling=False,
+            mlp=True,
+            device=device,
+            shift=3.0,
+        ),
+        device=device,
+    )
+    columns = _distinct_values(3, 5, 6, offset=3.1, scale=1.5).to(device)
+
+    with torch.no_grad():
+        expected, expected_kv = module(
+            columns,
+            key_value=columns[..., :4, :],
+            return_key_value=True,
+        )
+        out, kv = module(
+            columns,
+            key_value=columns[..., :4, :],
+            return_key_value=True,
+            batch_size_limit=1,
+        )
+
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(kv.key, expected_kv.key)
+    torch.testing.assert_close(kv.value, expected_kv.value)

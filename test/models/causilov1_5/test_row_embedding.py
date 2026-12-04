@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from typing import cast
 
 import torch
 from torch import Tensor
+from torch.nn import Embedding
 
-from sdm.models.causilov1_5.row_embedding import RowLayer
+from sdm.cache import Cache
+from sdm.models.causilov1_5.row_embedding import RowEmbedding, RowLayer
 from sdm.testing import withCUDA
 
 
@@ -209,3 +212,229 @@ def test_final_row_layer(device: torch.device) -> None:
         out_readout_token, expected_readout_token.to(device)
     )
     torch.testing.assert_close(out_x, x)
+
+
+@withCUDA
+def test_row_layer_chunks(device: torch.device) -> None:
+    # Chunks of the rows give the same readout tokens and cells.
+    readout_token = _distinct_values(3, 4, 6, offset=5.3, scale=1.2).to(device)
+    x = _distinct_values(3, 5, 6, offset=6.4, scale=1.5).to(device)
+
+    for final in (False, True):
+        module = _row_layer(final=final, device=device)
+        with torch.no_grad():
+            expected = module(readout_token, x)
+            out = module(readout_token, x, batch_size_limit=1)
+        torch.testing.assert_close(out[0], expected[0])
+        torch.testing.assert_close(out[1], expected[1])
+
+
+def _block_spec(
+    prefix: str,
+    base: float,
+    query_scaling: bool,
+    mlp: bool,
+) -> dict[str, tuple[float, float]]:
+    # Weights of one `CausiloV1_5TransformerBlock`, offsets from `base`, as for
+    # an upstream `AttentionLayer` in the reference.
+    spec = {
+        "attn.qkv_lin.weight": (0.0, 0.5),
+        "attn.qkv_lin.bias": (0.1, 0.1),
+        "attn.out_lin.weight": (0.2, 0.4),
+        "attn.out_lin.bias": (0.3, 0.1),
+        "query_norm.weight": (0.4, 1.0),
+    }
+    if query_scaling:
+        spec |= {
+            "attn.sdpa.query_scaling.scale.0.weight": (0.5, 0.5),
+            "attn.sdpa.query_scaling.scale.0.bias": (0.6, 0.3),
+            "attn.sdpa.query_scaling.scale.2.weight": (0.7, 0.05),
+            "attn.sdpa.query_scaling.scale.2.bias": (0.8, 0.1),
+            "attn.sdpa.query_scaling.gate.0.weight": (0.9, 0.4),
+            "attn.sdpa.query_scaling.gate.0.bias": (1.0, 0.2),
+            "attn.sdpa.query_scaling.gate.2.weight": (1.1, 0.05),
+            "attn.sdpa.query_scaling.gate.2.bias": (1.2, 0.05),
+        }
+    if mlp:
+        spec |= {
+            "mlp.1.up_lin.weight": (1.3, 0.4),
+            "mlp.1.up_lin.bias": (1.4, 0.1),
+            "mlp.1.gate_lin.weight": (1.5, 0.4),
+            "mlp.1.gate_lin.bias": (1.6, 0.1),
+            "mlp.1.down_lin.weight": (1.7, 0.3),
+            "mlp.1.down_lin.bias": (1.8, 0.1),
+            "mlp.0.weight": (1.9, 1.0),
+        }
+    return {
+        prefix + name: (base + offset, scale)
+        for name, (offset, scale) in spec.items()
+    }
+
+
+def _row_embedding(num_classes: int, device: torch.device) -> RowEmbedding:
+    # Four channels, two layers, two heads per column and row layer, seven
+    # inducing points and four readout tokens.
+    module = RowEmbedding(
+        num_classes=num_classes,
+        channels=4,
+        num_layers=2,
+        num_col_heads=2,
+        num_row_heads=2,
+        num_frequencies=16,
+        num_rank_frequencies=4,
+        num_inducing_points=7,
+        num_readout_tokens=4,
+        device=device,
+    )
+    spec = {
+        "cell_embedding.freq": (0.1, 0.3),
+        "cell_embedding.rank_freq": (0.2, 0.8),
+        "cell_embedding.lin.weight": (0.3, 0.3),
+        "cell_embedding.lin.bias": (0.4, 0.1),
+        "cell_embedding.nan_lin.weight": (0.5, 0.5),
+        "readout_token": (0.8, 1.0),
+        "norm.weight": (0.9, 1.0),
+    }
+    if num_classes:
+        spec["y_emb.weight"] = (0.6, 0.5)  # Overwritten below.
+    else:
+        spec |= {"y_lin.weight": (0.6, 0.5), "y_lin.bias": (0.7, 0.1)}
+    for i in range(2):
+        base = 1.0 + 10 * i
+        col, row = f"col_blocks.{i}.", f"row_blocks.{i}."
+        spec[f"{col}inducing_points"] = (base, 1.0)
+        spec |= _block_spec(f"{col}inducing_block.", base + 0.05, True, True)
+        spec |= _block_spec(f"{col}output_block.", base + 2.05, False, True)
+        spec |= _block_spec(f"{row}gather.", base + 4.05, True, False)
+        spec |= _block_spec(f"{row}broadcast.", base + 6.05, True, False)
+        spec |= {
+            f"{row}{name}": value
+            for name, value in _block_spec(
+                "", base + 8.05, False, True
+            ).items()
+            if name.startswith("mlp.")
+        }
+    _fill_parameters(module, spec)
+    if num_classes:
+        # Upstream embeds one-hot classes with a linear layer; the embedding's
+        # rows are that layer's weight columns plus its bias.
+        weight = _distinct_values(4, num_classes, offset=0.6, scale=0.5)
+        bias = _distinct_values(4, offset=0.7, scale=0.1)
+        with torch.no_grad():
+            cast(Embedding, module.y_emb).weight.copy_(weight.T + bias)
+    return module
+
+
+def _table(device: torch.device) -> Tensor:
+    # The first three rows are context; NaN in context and query rows.
+    nan = math.nan
+    return torch.tensor(
+        [
+            [0.7, nan, 1.9],
+            [-1.3, 0.2, -0.4],
+            [0.7, -0.6, 0.3],
+            [2.4, -0.6, nan],
+            [-0.2, 1.1, -0.4],
+        ],
+        device=device,
+    )
+
+
+@withCUDA
+def test_row_embedding_classification(device: torch.device) -> None:
+    # Reference: `causilo.v1_5.execution.runner.ModelRunner._encode_rows` on a
+    # classifier with these dimensions.
+    module = _row_embedding(num_classes=10, device=device)
+    x = _table(device)
+    y = torch.tensor([2, 0, 7], device=device)
+
+    out = module(x, y)
+
+    expected = torch.tensor(
+        [
+            [
+                [-0.15680878, 1.3363439, 0.94090676, 0.95471901],
+                [-0.10110878, 1.6564378, 0.86375207, -0.43001124],
+                [-0.39055717, -1.0106883, -1.5880197, -0.28285137],
+                [-0.62203383, -1.2933384, -1.0434383, 0.60151231],
+            ],
+            [
+                [-0.23743612, 1.3626784, 1.0313169, 0.81145245],
+                [-0.22429408, 1.5666322, 0.94599193, -0.51851296],
+                [-0.55567694, -0.90587169, -1.5290329, -0.4507252],
+                [-0.89195085, -1.2304771, -0.84922409, 0.51115018],
+            ],
+            [
+                [-0.15143861, 1.3700864, 0.94541812, 0.90812147],
+                [-0.11231824, 1.6370454, 0.83633399, -0.52674717],
+                [-0.45927557, -0.96491402, -1.5707814, -0.35786548],
+                [-0.70774132, -1.2803121, -0.99366134, 0.56852973],
+            ],
+            [
+                [-0.2482366, 1.3465171, 1.039916, 0.8222596],
+                [-0.24653615, 1.5612699, 0.967466, -0.48591346],
+                [-0.69701856, -0.9498229, -1.4022483, -0.44658086],
+                [-1.0195587, -1.2064582, -0.62584066, 0.50932646],
+            ],
+            [
+                [-0.20047835, 1.3837261, 0.99536693, 0.82953173],
+                [-0.15014079, 1.6068032, 0.86381954, -0.56022662],
+                [-0.53884697, -0.92080784, -1.5352093, -0.4332059],
+                [-0.87167966, -1.242238, -0.85317409, 0.52664429],
+            ],
+        ]
+    )
+    torch.testing.assert_close(out, expected.flatten(-2).to(device))
+
+    # The context recorded in `fit` embeds the query rows alone in `predict`.
+    cache = Cache()
+    module(x[:3], y, cache=cache)
+    replayed = module(x[3:], y[:0], cache=cache.freeze())
+    torch.testing.assert_close(replayed, out[3:])
+
+
+@withCUDA
+def test_row_embedding_regression(device: torch.device) -> None:
+    # Reference: `causilo.v1_5.execution.runner.ModelRunner._encode_rows` on a
+    # regressor with these dimensions.
+    module = _row_embedding(num_classes=0, device=device)
+    x = _table(device)
+    y = torch.tensor([0.3, -1.1, 0.8], device=device)
+
+    out = module(x, y)
+
+    expected = torch.tensor(
+        [
+            [
+                [-0.1431554, 1.3428159, 0.92967534, 0.95847702],
+                [-0.06735193, 1.6661173, 0.83704013, -0.44834685],
+                [-0.39718345, -1.0020415, -1.5883989, -0.29609701],
+                [-0.62001157, -1.2957841, -1.0365548, 0.60931867],
+            ],
+            [
+                [-0.29308131, 1.396976, 1.0840899, 0.66494983],
+                [-0.30089265, 1.5036973, 0.96297735, -0.60167289],
+                [-0.77448404, -0.79779512, -1.36141, -0.61541861],
+                [-1.1377342, -1.1066115, -0.61010361, 0.3774341],
+            ],
+            [
+                [-0.11984993, 1.3391416, 0.9063133, 0.98540097],
+                [-0.03387057, 1.6770899, 0.80230409, -0.46847484],
+                [-0.43479255, -0.97802889, -1.5794066, -0.33472916],
+                [-0.67777354, -1.2912186, -0.99414408, 0.59387255],
+            ],
+            [
+                [-0.24675256, 1.3473758, 1.0379939, 0.82359058],
+                [-0.24369568, 1.5635245, 0.96409619, -0.48682818],
+                [-0.70341933, -0.95021826, -1.3964095, -0.4474853],
+                [-1.0236104, -1.2050523, -0.6178813, 0.50946522],
+            ],
+            [
+                [-0.19902852, 1.3814991, 0.99297446, 0.83566844],
+                [-0.14865328, 1.6089635, 0.86246556, -0.55689454],
+                [-0.54618043, -0.92633593, -1.528353, -0.43030605],
+                [-0.87373537, -1.2455413, -0.83944303, 0.53321284],
+            ],
+        ]
+    )
+    torch.testing.assert_close(out, expected.flatten(-2).to(device))
