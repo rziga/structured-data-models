@@ -4,9 +4,31 @@
 import math
 
 import torch
+from torch import Tensor
 
-from sdm.models.causilov1_5.cell_embedding import ecdf_ranks, fit_ecdf
+from sdm.cache import Cache
+from sdm.models.causilov1_5.cell_embedding import CellEmbedding
 from sdm.testing import withCUDA
+
+
+def _distinct_values(*shape: int, offset: float, scale: float = 1.0) -> Tensor:
+    # Distinct, mixed-sign values, as in the upstream reference scripts.
+    values = torch.arange(math.prod(shape)) * 0.37 + offset
+    return values.sin().reshape(shape) * scale
+
+
+def _fill_parameters(
+    module: torch.nn.Module,
+    spec: dict[str, tuple[float, float]],
+) -> None:
+    params = dict(module.named_parameters())
+    assert params.keys() == spec.keys()
+    with torch.no_grad():
+        for name, (offset, scale) in spec.items():
+            param = params[name]
+            param.copy_(
+                _distinct_values(*param.size(), offset=offset, scale=scale)
+            )
 
 
 @withCUDA
@@ -31,7 +53,7 @@ def test_ecdf_ranks(device: torch.device) -> None:
     # A second table, so ranks must stay within their own table.
     x = torch.stack([table, -table])
 
-    out = ecdf_ranks(x, fit_ecdf(x[..., :4, :]))
+    out = CellEmbedding.ecdf_ranks(x, CellEmbedding.fit_ecdf(x[..., :4, :]))
 
     expected = torch.tensor(
         [
@@ -56,3 +78,65 @@ def test_ecdf_ranks(device: torch.device) -> None:
         ]
     )
     torch.testing.assert_close(out, expected.to(device), equal_nan=True)
+
+
+@withCUDA
+def test_cell_embedding(device: torch.device) -> None:
+    # Reference: `causilo.v1_5.nn.embeddings.FeatureEmbedding` without targets.
+    module = CellEmbedding(
+        channels=4,
+        num_frequencies=16,
+        num_rank_frequencies=4,
+        device=device,
+    )
+    _fill_parameters(
+        module,
+        {
+            "freq": (0.1, 0.3),
+            "rank_freq": (0.2, 0.8),
+            "lin.weight": (0.3, 0.3),
+            "lin.bias": (0.4, 0.1),
+            "nan_lin.weight": (0.5, 0.5),
+        },
+    )
+    # The first three rows are context. Ties, NaN in the context and in a
+    # query, a value above the context range, and -inf.
+    nan, inf = math.nan, math.inf
+    x = torch.tensor(
+        [[0.7, nan], [-1.3, 0.2], [0.7, -0.6], [2.4, -0.6], [-inf, nan]],
+        device=device,
+    )
+
+    out = module(x, train_size=3)
+
+    expected = torch.tensor(
+        [
+            [
+                [2.5911314, -1.8656372, 0.86248255, 0.70980346],
+                [0.27865461, 0.45177799, 0.56375539, 0.59943104],
+            ],
+            [
+                [-1.0179332, 0.91539681, -0.30490041, -0.066239916],
+                [0.71189839, -0.25970405, -0.016488053, 0.613509],
+            ],
+            [
+                [2.5911314, -1.8656372, 0.86248255, 0.70980346],
+                [-0.99329913, 1.1535814, -0.73861867, 0.44048977],
+            ],
+            [
+                [-2.0324178, 2.4942849, -2.0021677, 1.269946],
+                [-0.99329913, 1.1535814, -0.73861867, 0.44048977],
+            ],
+            [
+                [0.16166592, -0.1729683, 0.38477528, -0.16239962],
+                [0.27865461, 0.45177799, 0.56375539, 0.59943104],
+            ],
+        ]
+    )
+    torch.testing.assert_close(out, expected.to(device))
+
+    # The context recorded in `fit` embeds the query rows alone in `predict`.
+    cache = Cache()
+    module(x[:3], train_size=3, cache=cache)
+    replayed = module(x[3:], cache=cache.freeze())
+    torch.testing.assert_close(replayed, out[3:])
