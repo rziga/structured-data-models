@@ -142,6 +142,8 @@ class RowLayer(torch.nn.Module):
         return readout_token if self.final else x
 
 
+# TODO: This is very close to Kumo Tabular's `RowEmbedding` (no RoPE, and
+# different cell embedding and layer stacks); consider a shared abstraction.
 class RowEmbedding(torch.nn.Module):
     def __init__(
         self,
@@ -227,9 +229,9 @@ class RowEmbedding(torch.nn.Module):
         R_train = y.size(-1)
         K = self.readout_token.size(-2)
         D = self.channels
+
         # Without gradients, write every stage into one preallocated buffer.
         inplace = not torch.is_grad_enabled()
-
         if inplace:
             # Unlike Kumo, keep the buffer in the input dtype under autocast:
             # upstream carries its residual stream in float32 between stages.
