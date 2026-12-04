@@ -36,7 +36,13 @@ def _fill_parameters(
 
 def _row_layer(final: bool, device: torch.device) -> RowLayer:
     # Six channels in two heads; weights as in the upstream reference.
-    module = RowLayer(channels=6, num_heads=2, final=final, device=device)
+    module = RowLayer(
+        channels=6,
+        num_heads=2,
+        num_readout_tokens=4,
+        final=final,
+        device=device,
+    )
     spec = {}
     for name, shift in (("gather", 0.0), ("broadcast", 2.0)):
         scaling = f"{name}.attn.sdpa.query_scaling"
@@ -75,7 +81,7 @@ def test_row_layer(device: torch.device) -> None:
     readout_token = _distinct_values(4, 6, offset=5.3, scale=1.2).to(device)
     x = _distinct_values(5, 6, offset=6.4, scale=1.5).to(device)
 
-    out_readout_token, out_x = module(readout_token, x)
+    out = module(torch.cat([readout_token, x], dim=-2))
 
     expected_readout_token = torch.tensor(
         [
@@ -157,10 +163,8 @@ def test_row_layer(device: torch.device) -> None:
             ],
         ]
     )
-    torch.testing.assert_close(
-        out_readout_token, expected_readout_token.to(device)
-    )
-    torch.testing.assert_close(out_x, expected_x.to(device))
+    torch.testing.assert_close(out[:4], expected_readout_token.to(device))
+    torch.testing.assert_close(out[4:], expected_x.to(device))
 
 
 @withCUDA
@@ -170,7 +174,7 @@ def test_final_row_layer(device: torch.device) -> None:
     readout_token = _distinct_values(4, 6, offset=5.3, scale=1.2).to(device)
     x = _distinct_values(5, 6, offset=6.4, scale=1.5).to(device)
 
-    out_readout_token, out_x = module(readout_token, x)
+    out = module(torch.cat([readout_token, x], dim=-2))
 
     expected_readout_token = torch.tensor(
         [
@@ -208,25 +212,29 @@ def test_final_row_layer(device: torch.device) -> None:
             ],
         ]
     )
-    torch.testing.assert_close(
-        out_readout_token, expected_readout_token.to(device)
-    )
-    torch.testing.assert_close(out_x, x)
+    torch.testing.assert_close(out, expected_readout_token.to(device))
 
 
 @withCUDA
-def test_row_layer_chunks(device: torch.device) -> None:
-    # Chunks of the rows give the same readout tokens and cells.
-    readout_token = _distinct_values(3, 4, 6, offset=5.3, scale=1.2).to(device)
-    x = _distinct_values(3, 5, 6, offset=6.4, scale=1.5).to(device)
+def test_row_layer_inplace(device: torch.device) -> None:
+    # Writing into the input, in chunks of rows or not, gives the same result.
+    readout_token = _distinct_values(3, 4, 6, offset=5.3, scale=1.2)
+    x = _distinct_values(3, 5, 6, offset=6.4, scale=1.5)
+    x = torch.cat([readout_token, x], dim=-2).to(device)
 
     for final in (False, True):
         module = _row_layer(final=final, device=device)
         with torch.no_grad():
-            expected = module(readout_token, x)
-            out = module(readout_token, x, batch_size_limit=1)
-        torch.testing.assert_close(out[0], expected[0])
-        torch.testing.assert_close(out[1], expected[1])
+            expected = module(x)
+            for batch_size_limit in (None, 1):
+                buffer = x.clone()
+                out = module(
+                    buffer,
+                    batch_size_limit=batch_size_limit,
+                    inplace=True,
+                )
+                assert out.data_ptr() == buffer.data_ptr()
+                torch.testing.assert_close(out, expected)
 
 
 def _block_spec(
@@ -386,11 +394,17 @@ def test_row_embedding_classification(device: torch.device) -> None:
     )
     torch.testing.assert_close(out, expected.flatten(-2).to(device))
 
+    # Without gradients, the stages write into one buffer.
+    with torch.no_grad():
+        torch.testing.assert_close(module(x, y), out)
+
     # The context recorded in `fit` embeds the query rows alone in `predict`.
-    cache = Cache()
-    module(x[:3], y, cache=cache)
-    replayed = module(x[3:], y[:0], cache=cache.freeze())
-    torch.testing.assert_close(replayed, out[3:])
+    for grad in (True, False):
+        with torch.set_grad_enabled(grad):
+            cache = Cache()
+            module(x[:3], y, cache=cache)
+            replayed = module(x[3:], y[:0], cache=cache.freeze())
+        torch.testing.assert_close(replayed, out[3:])
 
 
 @withCUDA
@@ -438,3 +452,20 @@ def test_row_embedding_regression(device: torch.device) -> None:
         ]
     )
     torch.testing.assert_close(out, expected.flatten(-2).to(device))
+
+
+@withCUDA
+def test_row_embedding_autocast(device: torch.device) -> None:
+    # Under autocast, the buffer and residual stream stay in float32, as
+    # upstream keeps them; only the products run in low precision.
+    module = _row_embedding(num_classes=10, device=device)
+    x = _table(device)
+    y = torch.tensor([2, 0, 7], device=device)
+
+    with torch.no_grad():
+        expected = module(x, y)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            out = module(x, y)
+
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, expected, rtol=0.02, atol=0.02)

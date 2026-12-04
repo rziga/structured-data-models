@@ -3,6 +3,7 @@
 
 import math
 
+import pytest
 import torch
 from torch import Tensor
 
@@ -140,3 +141,67 @@ def test_cell_embedding(device: torch.device) -> None:
     module(x[:3], train_size=3, cache=cache)
     replayed = module(x[3:], cache=cache.freeze())
     torch.testing.assert_close(replayed, out[3:])
+
+
+@withCUDA
+def test_cell_embedding_chunks(device: torch.device) -> None:
+    # Without gradients, chunks of rows written into a strided buffer give the
+    # same embeddings.
+    module = CellEmbedding(
+        channels=4,
+        num_frequencies=16,
+        num_rank_frequencies=4,
+        device=device,
+    )
+    nan = math.nan
+    x = torch.tensor(
+        [
+            [[0.7, nan], [-1.3, 0.2], [0.7, -0.6], [2.4, -0.6], [-0.2, nan]],
+            [[1.1, -0.4], [nan, 0.9], [-0.5, 0.3], [0.2, 1.7], [0.6, -0.8]],
+        ],
+        device=device,
+    )
+    expected = module(x, train_size=3)
+
+    with torch.no_grad():
+        torch.testing.assert_close(
+            module(x, train_size=3, batch_size_limit=1), expected
+        )
+        # Columns two to four of a wider buffer, as in `RowEmbedding`.
+        buffer = x.new_zeros((2, 5, 5, 4))
+        out = module(
+            x,
+            train_size=3,
+            batch_size_limit=1,
+            out=buffer[..., 2:4, :],
+        )
+        assert out.data_ptr() == buffer[..., 2:4, :].data_ptr()
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(
+            buffer[..., :2, :], buffer.new_zeros(2, 5, 2, 4)
+        )
+        # A half-precision buffer receives the float32 embeddings.
+        half = module(
+            x,
+            train_size=3,
+            out=x.new_empty((2, 5, 2, 4), dtype=torch.float16),
+        )
+        torch.testing.assert_close(half, expected.half())
+
+    with pytest.raises(RuntimeError, match="only supported when gradients"):
+        module(x, train_size=3, out=buffer[..., 2:4, :])
+
+    expected.sum().backward()
+    assert module.lin.weight.grad is not None
+    assert module.nan_lin.weight.grad is not None
+
+
+def test_cell_embedding_rejects_broadcastable_output() -> None:
+    module = CellEmbedding(
+        channels=4, num_frequencies=2, num_rank_frequencies=2
+    )
+    with (
+        torch.inference_mode(),
+        pytest.raises(ValueError, match="'out' has an incorrect shape"),
+    ):
+        module(torch.zeros(6, 3), train_size=4, out=torch.empty(1, 6, 3, 4))

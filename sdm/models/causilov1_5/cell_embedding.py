@@ -19,12 +19,13 @@
 # ruff: noqa: D101, D102
 
 import math
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import torch
 from torch import Tensor
 from torch.nn import Linear, Parameter
 
+from sdm._memory import chunk_memory_limit
 from sdm.cache import Cache
 
 
@@ -39,12 +40,15 @@ class CellEmbedding(torch.nn.Module):
     ) -> None:
         super().__init__()
         factory_kwargs: dict[str, Any] = {"device": device, "dtype": dtype}
+        self.channels = channels
+        self.num_frequencies = num_frequencies
+        self.num_rank_frequencies = num_rank_frequencies
 
         self.freq = Parameter(torch.randn(num_frequencies, **factory_kwargs))
         self.rank_freq = Parameter(
             torch.randn(num_rank_frequencies, **factory_kwargs)
         )
-        # Inputs: value waves, the value itself, rank waves.
+        # Input dim: value waves, the value itself, rank waves.
         self.lin = Linear(
             2 * num_frequencies + 1 + 2 * num_rank_frequencies,
             channels,
@@ -58,7 +62,19 @@ class CellEmbedding(torch.nn.Module):
         *,
         train_size: int | None = None,
         cache: Cache | None = None,
+        batch_size_limit: int | Literal["auto"] | None = None,
+        out: Tensor | None = None,  # [..., R, C, D]
     ) -> Tensor:  # [..., R, C, D]
+        if out is not None and torch.is_grad_enabled():
+            raise RuntimeError(
+                "'out' is only supported when gradients are disabled"
+            )
+
+        *B, R, C = x.size()
+        if out is not None and out.size() != (*B, R, C, self.channels):
+            raise ValueError("'out' has an incorrect shape")
+
+        # ECDF:
         if cache is not None and cache.is_replaying:
             ecdf = cast(Tensor, cache["cell_ecdf"])
         else:
@@ -68,20 +84,106 @@ class CellEmbedding(torch.nn.Module):
         if cache is not None and cache.is_recording:
             cache["cell_ecdf"] = ecdf
 
-        ranks = self.ecdf_ranks(x, ecdf)  # [..., R, C]
-        missing = x.isnan()
-        values = x.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
+        # As upstream, embed cells in float32, also under autocast:
+        dtype = torch.float32
 
-        waves = self._fourier(values, self.freq)  # [..., R, C, 2F]
-        waves = waves.masked_fill(missing.unsqueeze(-1), 0.0)
-        rank_waves = self._fourier(ranks.nan_to_num(), self.rank_freq)
-        rank_waves = rank_waves.masked_fill(
-            ~ranks.isfinite().unsqueeze(-1), 0.0
-        )
+        # The missing-value flag is the last input feature. One weight per
+        # column, so the batched product writes into the strided column
+        # blocks of `out` (row-agnostic):
+        weight = torch.cat([self.lin.weight, self.nan_lin.weight], dim=-1)
+        weight = weight.to(dtype).mT.expand(C, -1, -1)  # [C, F, D]
+        bias = self.lin.bias.to(dtype)
 
-        features = torch.cat([waves, values.unsqueeze(-1), rank_waves], dim=-1)
-        nan_emb = self.nan_lin(missing.unsqueeze(-1).to(x.dtype))
-        return self.lin(features) + nan_emb
+        if torch.is_grad_enabled():
+            return self._forward(x, ecdf, weight, bias, out=out)
+
+        if batch_size_limit == "auto":
+            batch_size_limit = None
+            if x.is_cuda and not torch.compiler.is_dynamo_compiling():
+                # TODO: recheck this after it's done as it's highly dependent
+                # on the _forward code
+
+                # Peak float32 temporaries per cell: the features, the
+                # largest phases, and the projection if `out` can't take it.
+                bytes_per_example = torch.float32.itemsize * (
+                    weight.size(-2)
+                    + max(self.num_frequencies, self.num_rank_frequencies)
+                    + self.channels
+                )
+
+                # Every chunk reads the sorted context of every column.
+                fixed_bytes = ecdf.numel() * ecdf.element_size()
+
+                memory_limit = chunk_memory_limit(x.device) - fixed_bytes
+                batch_size_limit = memory_limit // max(bytes_per_example, 1)
+                batch_size_limit = max(batch_size_limit, 1)
+
+        if batch_size_limit is None:
+            return self._forward(x, ecdf, weight, bias, out=out)
+
+        if out is None:
+            out = x.new_empty((*B, R, C, self.channels), dtype=dtype)
+
+        rows_per_chunk = max(1, batch_size_limit // max(math.prod(B) * C, 1))
+        for start in range(0, R, rows_per_chunk):
+            rows = slice(start, start + rows_per_chunk)
+            self._forward(
+                x=x[..., rows, :],
+                ecdf=ecdf,
+                weight=weight,
+                bias=bias,
+                out=out[..., rows, :, :],
+            )
+
+        return out
+
+    def _forward(
+        self,
+        x: Tensor,  # [..., R, C]
+        ecdf: Tensor,  # [..., C, R_train]
+        weight: Tensor,  # [C, F, D]
+        bias: Tensor,  # [D]
+        *,
+        out: Tensor | None = None,  # [..., R, C, D]
+    ) -> Tensor:  # [..., R, C, D]
+        *B, R, C = x.size()
+        F = self.num_frequencies
+        F_r = self.num_rank_frequencies
+
+        with torch.autocast(x.device.type, enabled=False):
+            ranks = self.ecdf_ranks(x, ecdf).mT  # [..., C, R]
+            x = x.to(weight.dtype).mT.contiguous()  # [..., C, R]
+            missing = x.isnan()
+            values = x.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
+
+            # Value waves, the value, rank waves, the missing-value flag:
+            features = x.new_empty((*B, C, R, 2 * F + 1 + 2 * F_r + 1))
+            waves = features[..., : 2 * F]
+            rank_waves = features[..., 2 * F + 1 : 2 * F + 1 + 2 * F_r]
+            self._fourier(values, self.freq, out=waves)
+            self._fourier(ranks.nan_to_num(), self.rank_freq, out=rank_waves)
+            waves.masked_fill_(missing.unsqueeze(-1), 0.0)
+            rank_waves.masked_fill_(~ranks.isfinite().unsqueeze(-1), 0.0)
+            features[..., 2 * F] = values
+            features[..., 2 * F + 1 + 2 * F_r] = missing
+            del waves, rank_waves, values, ranks, missing
+
+            if (
+                out is None
+                or out.dtype != weight.dtype
+                or torch.compiler.is_compiling()
+            ):
+                # projected: [..., R, C, D]
+                projected = torch.matmul(features, weight).transpose(-3, -2)
+                projected += bias
+                if out is None:
+                    return projected
+                return out.copy_(projected)
+
+            torch.matmul(features, weight, out=out.transpose(-3, -2))
+            out += bias
+
+        return out
 
     @staticmethod
     def fit_ecdf(
@@ -109,6 +211,17 @@ class CellEmbedding(torch.nn.Module):
         return ranks.mT
 
     @staticmethod
-    def _fourier(x: Tensor, freq: Tensor) -> Tensor:  # [..., 2F]
-        phases = 2 * math.pi * x.unsqueeze(-1) * freq
-        return torch.cat([phases.sin(), phases.cos()], dim=-1)
+    def _fourier(
+        x: Tensor,  # [...]
+        freq: Tensor,  # [F]
+        *,
+        out: Tensor,  # [..., 2F]
+    ) -> None:
+        phases = 2 * math.pi * x.unsqueeze(-1) * freq  # [..., F]
+        F = freq.size(-1)
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
+            out[..., :F] = phases.sin()
+            out[..., F:] = phases.cos()
+        else:
+            torch.sin(phases, out=out[..., :F])
+            torch.cos(phases, out=out[..., F:])
