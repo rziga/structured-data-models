@@ -16,14 +16,216 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
+# ruff: noqa: D205
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from typing import Any, ClassVar, cast
 
 import torch
 from torch import Tensor
+from torch.nn import ModuleDict
 
+from sdm import Recipe, RelatedTables, Stype, TableTensor, Task, TaskLike
 from sdm.cache import Cache
+from sdm.models._huggingface import download_checkpoint
+from sdm.models.base import ICLModel
+from sdm.models.causilov1_5.ckpt import remap_ckpt
 from sdm.models.causilov1_5.icl import ICLBlock
+from sdm.models.causilov1_5.recipe import default_recipe
 from sdm.models.causilov1_5.row_embedding import RowEmbedding
+
+_QUANTILE_COLUMNS = tuple(f"q{i:03d}" for i in range(1, 1000))
+
+
+class CausiloV1_5(ICLModel):
+    r"""The tabular foundation model from the `"Causilo Technical Report"
+    <https://arxiv.org/abs/2609.22866>`__ paper.
+
+    :class:`CausiloV1_5` embeds each cell from Fourier features of its value
+    and of its rank among the column's context values, plus a learned
+    missing-value embedding. Eight pairs of column and row layers follow:
+    column layers attend across rows through induced set attention over the
+    context rows, and row layers gather each row's cells into learnable readout
+    tokens and broadcast them back. A dataset-wise in-context learning
+    transformer then predicts each query row from the labeled context rows,
+    giving logits for up to 10 classes or 999 regression quantiles.
+
+    Ported from `Causilo <https://github.com/nums-ai/causilo>`__ at commit
+    ``9507adc`` (v1.5.1), with weights from
+    `nums-ai/causilo-1.5 <https://huggingface.co/nums-ai/causilo-1.5>`__ at
+    revision ``4ca2275``.
+
+    .. note::
+        :class:`CausiloV1_5` model weights are distributed under the
+        `Nums AI Model License <https://huggingface.co/nums-ai/causilo-1.5/
+        blob/main/LICENSE>`__.
+        Before downloading pretrained weights, users must accept the license
+        either interactively when prompted or explicitly via
+        ``accept_license=True``.
+
+    Args:
+        task: The tasks to initialize. If ``None``, all tasks supported by this
+            model are initialized.
+        pretrained: Whether to load the pretrained checkpoints.
+        accept_license: Whether to accept the `Nums AI Model License
+            <https://huggingface.co/nums-ai/causilo-1.5/blob/main/LICENSE>`__
+            without showing the interactive license prompt.
+        device: The device.
+    """
+
+    supported_feature_stypes: ClassVar[frozenset[Stype]] = frozenset(
+        {Stype.numerical}
+    )
+    supported_target_stypes: ClassVar[frozenset[Stype]] = frozenset(
+        {Stype.numerical, Stype.categorical}
+    )
+    supports_multi_target: ClassVar[bool] = False
+    supports_context_only_columns: ClassVar[bool] = False
+    supports_related_tables: ClassVar[bool] = False
+
+    paper: ClassVar[str] = "https://arxiv.org/abs/2609.22866"
+    source: ClassVar[str] = "https://github.com/nums-ai/causilo"
+    release_date: ClassVar[str] = "2026-11-25"
+    parameter_count: ClassVar[str] = "275.04M-277.05M"
+    code_license: ClassVar[tuple[str, str]] = (
+        "Apache-2.0",
+        "https://github.com/nums-ai/causilo/blob/main/LICENSE",
+    )
+    weights_license: ClassVar[tuple[str, str]] = (
+        "Nums AI Model License",
+        "https://huggingface.co/nums-ai/causilo-1.5/blob/main/LICENSE",
+    )
+    metadata: ClassVar[Mapping[str, str]] = {
+        "Classification Output": (
+            "Class probabilities; ECOC for more than 10 classes"
+        ),
+        "Regression Output": (
+            '999 quantiles named ``"q001"`` through ``"q999"``'
+        ),
+        "Missing Values": "Handled natively",
+        "Pretraining Scope": "Unknown",
+    }
+
+    def __init__(
+        self,
+        task: TaskLike | Iterable[TaskLike] | None = None,
+        pretrained: bool = True,
+        accept_license: bool = False,
+        device: torch.device | str | None = None,
+    ) -> None:
+        super().__init__(task=task)
+
+        self.models: ModuleDict[TaskLike, torch.nn.Module] = ModuleDict()
+        for task in self.tasks:
+            self.models[task] = _CausiloV1_5(
+                num_classes=10 if task == Task.classification else 0,
+                num_quantiles=999 if task == Task.regression else 0,
+                device="meta" if pretrained else device,
+            )
+
+        if pretrained:
+            self._load_from_pretrained(accept_license, device=device)
+
+        self.eval()
+
+    def default_recipe(self) -> Recipe:  # noqa: D102
+        return default_recipe()
+
+    def _load_from_pretrained(
+        self,
+        accept_license: bool,
+        device: torch.device | str | None,
+    ) -> CausiloV1_5:
+        from safetensors.torch import load_file  # noqa: PLC0415
+
+        CAUSILO_LICENSE_PROMPT = (
+            "Causilo 1.5 pretrained weights are distributed under the Nums AI "
+            "Model License and may be used only for non-commercial purposes. "
+            "Review the license at 'https://huggingface.co/nums-ai/"
+            "causilo-1.5/blob/main/LICENSE' before downloading."
+        )
+
+        device = torch.get_default_device() if device is None else device
+
+        for task, model in self.models.items():
+            if task == Task.classification:
+                folder = "classifier"
+            else:
+                assert task == Task.regression
+                folder = "regressor"
+
+            path = download_checkpoint(
+                repo_id="nums-ai/causilo-1.5",
+                filename=f"{folder}/model.safetensors",
+                revision="4ca2275bae85014a19422e8c18fcf8f24c5c14e1",
+                license_prompt=None
+                if accept_license
+                else CAUSILO_LICENSE_PROMPT,
+                config_filename=f"{folder}/config.json",
+            )
+            ckpt = load_file(path, device=str(device))
+            ckpt = remap_ckpt(ckpt, is_classifier=task == Task.classification)
+            model.load_state_dict(ckpt, assign=True)
+
+        return self
+
+    def _forward(
+        self,
+        x_context: TableTensor | None,  # [..., R_context, D]
+        y_context: TableTensor | None,  # [..., R_context, 1]
+        x_query: TableTensor | None,  # [..., R_query, D]
+        x_context_only: TableTensor | None,  # [..., R_context, D_only]
+        related_context_tables: RelatedTables[TableTensor] | None,
+        related_query_tables: RelatedTables[TableTensor] | None,
+        cache: Cache | None,
+        generator: torch.Generator | None,
+        **kwargs: Any,
+    ) -> TableTensor:  # [..., R_query, num_classes or 999]
+
+        if x_query is None and x_context is not None:
+            x = x_context.numerical
+        elif x_context is None and x_query is not None:
+            x = x_query.numerical
+        else:
+            assert x_context is not None
+            assert x_query is not None
+            x = torch.cat([x_context.numerical, x_query.numerical], dim=-2)
+
+        classes: Tensor | None = None
+        if y_context is not None and y_context.categorical.size(-1) > 0:
+            y = y_context.categorical.code.squeeze(-1)
+            classes = y_context.categorical.categories[0]
+        elif y_context is not None and y_context.numerical.size(-1) > 0:
+            y = y_context.numerical.squeeze(-1)
+        else:
+            assert cache is not None
+            classes = cast(Tensor | None, cache["classes"])
+            y = x.new_empty(
+                (*x.size()[:-2], 0),
+                dtype=torch.int64 if classes is not None else x.dtype,
+            )
+
+        if classes is None:
+            out = self.models[Task.regression](x=x, y=y, cache=cache)
+            return TableTensor(
+                columns={Stype.numerical: _QUANTILE_COLUMNS},
+                numerical=out,
+            )
+
+        # TODO: Upstream's ECOC above 10 classes (plan step 9).
+        if len(classes) > 10:
+            raise ValueError(
+                f"{self.__class__.__name__!r} only supports up to 10 classes "
+                f"(got {len(classes)})"
+            )
+
+        out = self.models[Task.classification](x=x, y=y, cache=cache)
+        return TableTensor(
+            columns={Stype.numerical: [str(i) for i in classes.tolist()]},
+            numerical=out[..., : len(classes)],
+        )
 
 
 class _CausiloV1_5(torch.nn.Module):
