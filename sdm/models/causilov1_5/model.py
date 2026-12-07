@@ -30,7 +30,7 @@ from torch.nn import ModuleDict
 from sdm import Recipe, RelatedTables, Stype, TableTensor, Task, TaskLike
 from sdm.cache import Cache
 from sdm.models._huggingface import download_checkpoint
-from sdm.models.base import ICLModel
+from sdm.models.base import ECOC, ICLModel
 from sdm.models.causilov1_5.ckpt import remap_ckpt
 from sdm.models.causilov1_5.icl import ICLBlock
 from sdm.models.causilov1_5.recipe import default_recipe
@@ -116,6 +116,9 @@ class CausiloV1_5(ICLModel):
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__(task=task)
+
+        if Task.classification in self.tasks:
+            self.ecoc = ECOC(max_classes=10)
 
         self.models: ModuleDict[TaskLike, torch.nn.Module] = ModuleDict()
         for task in self.tasks:
@@ -214,17 +217,26 @@ class CausiloV1_5(ICLModel):
                 numerical=out,
             )
 
-        # TODO: Upstream's ECOC above 10 classes (plan step 9).
-        if len(classes) > 10:
-            raise ValueError(
-                f"{self.__class__.__name__!r} only supports up to 10 classes "
-                f"(got {len(classes)})"
-            )
+        out = self.ecoc(
+            model=self.models[Task.classification],
+            x=x,
+            y=y,
+            num_classes=len(classes),
+            num_members=x.size(0) if x.dim() > 2 else 1,
+            cache=cache,
+            generator=generator,
+        )
+        if cache is not None and cache.is_replaying:
+            columns = cast(tuple[str, ...], cache["class_columns"])
+        else:
+            columns = tuple(str(i) for i in classes.tolist())
 
-        out = self.models[Task.classification](x=x, y=y, cache=cache)
+        if cache is not None and cache.is_recording:
+            cache["class_columns"] = columns
+
         return TableTensor(
-            columns={Stype.numerical: [str(i) for i in classes.tolist()]},
-            numerical=out[..., : len(classes)],
+            columns={Stype.numerical: columns},
+            numerical=out,
         )
 
 

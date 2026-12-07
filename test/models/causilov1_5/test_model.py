@@ -333,3 +333,66 @@ def test_forward(
     assert model._cache.size() > 0
     assert model.predict(x_query).allclose(out, atol=1e-4, rtol=1e-4)
     model.clear()
+
+
+@pytest.mark.parametrize("estimator_batch_size", [1, 2, None])
+def test_forward_many_classes(
+    estimator_batch_size: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # More than 10 classes run through ECOC codebooks drawn per estimator.
+    monkeypatch.setattr(
+        causilo_module,
+        "_CausiloV1_5",
+        functools.partial(
+            causilo_module._CausiloV1_5,
+            channels=8,
+            num_embedding_layers=1,
+            num_embedding_col_heads=2,
+            num_embedding_row_heads=2,
+            num_inducing_points=3,
+            num_icl_layers=2,
+            num_icl_heads=2,
+        ),
+    )
+    model = CausiloV1_5(task="classification", pretrained=False)
+    x_context, x_query = TableTensor.from_tensor(torch.randn(28, 4)).split(
+        24, dim=0
+    )
+    target = TableTensor(
+        columns={Stype.categorical: ("target",)},
+        categorical=CategoricalTensor(
+            code=torch.arange(24).remainder(12).unsqueeze(-1),
+            categories=(torch.arange(12),),
+        ),
+    )
+
+    def forward(size: int | None) -> TableTensor:
+        return model(
+            x_context=x_context,
+            y_context=target,
+            x_query=x_query,
+            num_estimators=4,
+            estimator_batch_size=size,
+            generator=torch.Generator().manual_seed(0),
+        )
+
+    expected = forward(1)
+    assert expected.columns[Stype.numerical] == tuple(map(str, range(12)))
+    assert expected.size() == (4, 12)
+    torch.testing.assert_close(expected.numerical.sum(dim=-1), torch.ones(4))
+
+    actual = forward(estimator_batch_size)
+    assert actual.columns == expected.columns
+    torch.testing.assert_close(actual.numerical, expected.numerical)
+
+    model.fit(
+        x=x_context,
+        y=target,
+        num_estimators=4,
+        estimator_batch_size=estimator_batch_size,
+        generator=torch.Generator().manual_seed(0),
+    )
+    actual = model.predict(x_query)
+    assert actual.columns == expected.columns
+    torch.testing.assert_close(actual.numerical, expected.numerical)
