@@ -1,0 +1,5 @@
+classifier uncached: out (2, 6, 10), max abs diff 2.57e-05, max rel diff 9.85e-05, max |expected| 7.10e+00
+classifier cached: out (2, 6, 10), max abs diff 1.76e-05, max rel diff 1.04e-04, max |expected| 7.10e+00
+regressor uncached: out (2, 6, 999), max abs diff 1.70e-04, max rel diff 4.04e-01, max |expected| 5.63e+00
+regressor cached: out (2, 6, 999), max abs diff 2.23e-04, max rel diff 5.34e-01, max |expected| 5.63e+00
+OK: CPU float32, {'rtol': 0.0001, 'atol': 0.0005}

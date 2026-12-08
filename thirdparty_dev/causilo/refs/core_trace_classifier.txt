@@ -1,0 +1,194 @@
+# classifier: config ModelConfig(max_classes=10, width=256, column_depth=8, prediction_depth=24), input x (2, 10, 5), y (2, 7), output (2, 3, 3)
+
+## Calls in execution order (first call of each submodule; N = any layer index; count = calls)
+feature_embedding.projection [Linear] x1: in [(2, 5, 10, 1, 41)]  -> (2, 5, 10, 1, 256)
+feature_embedding.target.projection [Linear] x1: in [(2, 5, 7, 10)]  -> (2, 5, 7, 256)
+feature_embedding.target [TargetEmbedding] x1: in [(2, 5, 7)]  -> (2, 5, 7, 256)
+feature_embedding [FeatureEmbedding] x1: in [(2, 5, 10, 1), (2, 5, 7, 1), (2, 5, 7)]  -> (2, 5, 10, 256)
+columns.layers.N.gather.attention_norm [RMSNorm] x16: in [(2, 5, 256, 256)]  -> (2, 5, 256, 256)
+columns.layers.N.gather.attention.scaling.length.0 [Linear] x8: in [(1, 1)]  -> (1, 64)
+columns.layers.N.gather.attention.scaling.length.1 [GELU] x8: in [(1, 64)]  -> (1, 64)
+columns.layers.N.gather.attention.scaling.length.2 [Linear] x8: in [(1, 64)]  -> (1, 256)
+columns.layers.N.gather.attention.scaling.length [Sequential] x8: in [(1, 1)]  -> (1, 256)
+columns.layers.N.gather.attention.scaling.content.0 [Linear] x8: in [(10, 4, 256, 64)]  -> (10, 4, 256, 64)
+columns.layers.N.gather.attention.scaling.content.1 [GELU] x8: in [(10, 4, 256, 64)]  -> (10, 4, 256, 64)
+columns.layers.N.gather.attention.scaling.content.2 [Linear] x8: in [(10, 4, 256, 64)]  -> (10, 4, 256, 64)
+columns.layers.N.gather.attention.scaling.content [Sequential] x8: in [(10, 4, 256, 64)]  -> (10, 4, 256, 64)
+columns.layers.N.gather.attention.scaling [QueryScale] x8: in [(10, 4, 256, 64), 'int']  -> (10, 4, 256, 64)
+columns.layers.N.gather.attention.output [Linear] x8: in [(2, 5, 256, 256)]  -> (2, 5, 256, 256)
+columns.layers.N.gather.feedforward_norm [RMSNorm] x8: in [(2, 5, 256, 256)]  -> (2, 5, 256, 256)
+columns.layers.N.gather.feedforward.value [Linear] x8: in [(2, 5, 256, 256)]  -> (2, 5, 256, 512)
+columns.layers.N.gather.feedforward.gate [Linear] x8: in [(2, 5, 256, 256)]  -> (2, 5, 256, 512)
+columns.layers.N.gather.feedforward.output [Linear] x8: in [(2, 5, 256, 512)]  -> (2, 5, 256, 256)
+columns.layers.N.gather.feedforward [FeedForward] x8: in [(2, 5, 256, 256)]  -> (2, 5, 256, 256)
+columns.layers.N.gather [ColumnAttention] x8: in [(2, 5, 256, 256), (2, 5, 7, 256)] {'weights': 'NoneType', 'separate_kv': 'bool'} -> (2, 5, 256, 256)
+columns.layers.N.broadcast.attention_norm [RMSNorm] x16: in [(2, 5, 10, 256)]  -> (2, 5, 10, 256)
+columns.layers.N.broadcast.attention.output [Linear] x8: in [(2, 5, 10, 256)]  -> (2, 5, 10, 256)
+columns.layers.N.broadcast.feedforward_norm [RMSNorm] x8: in [(2, 5, 10, 256)]  -> (2, 5, 10, 256)
+columns.layers.N.broadcast.feedforward.value [Linear] x8: in [(2, 5, 10, 256)]  -> (2, 5, 10, 512)
+columns.layers.N.broadcast.feedforward.gate [Linear] x8: in [(2, 5, 10, 256)]  -> (2, 5, 10, 512)
+columns.layers.N.broadcast.feedforward.output [Linear] x8: in [(2, 5, 10, 512)]  -> (2, 5, 10, 256)
+columns.layers.N.broadcast.feedforward [FeedForward] x8: in [(2, 5, 10, 256)]  -> (2, 5, 10, 256)
+columns.layers.N.broadcast [ColumnAttention] x8: in [(2, 5, 10, 256), (2, 5, 256, 256)]  -> (2, 5, 10, 256)
+columns.layers.N [ColumnLayer] x8: in [(2, 5, 10, 256), 'int'] {'weights': 'NoneType'} -> (2, 5, 10, 256)
+row.layers.N.gather_norm [RMSNorm] x16: in [(2, 10, 4, 256)]  -> (2, 10, 4, 256)
+row.layers.N.gather.scaling.length.0 [Linear] x8: in [(1, 1)]  -> (1, 64)
+row.layers.N.gather.scaling.length.1 [GELU] x8: in [(1, 64)]  -> (1, 64)
+row.layers.N.gather.scaling.length.2 [Linear] x8: in [(1, 64)]  -> (1, 256)
+row.layers.N.gather.scaling.length [Sequential] x8: in [(1, 1)]  -> (1, 256)
+row.layers.N.gather.scaling.content.0 [Linear] x8: in [(20, 8, 4, 32)]  -> (20, 8, 4, 64)
+row.layers.N.gather.scaling.content.1 [GELU] x8: in [(20, 8, 4, 64)]  -> (20, 8, 4, 64)
+row.layers.N.gather.scaling.content.2 [Linear] x8: in [(20, 8, 4, 64)]  -> (20, 8, 4, 32)
+row.layers.N.gather.scaling.content [Sequential] x8: in [(20, 8, 4, 32)]  -> (20, 8, 4, 32)
+row.layers.N.gather.scaling [QueryScale] x8: in [(20, 8, 4, 32), 'int']  -> (20, 8, 4, 32)
+row.layers.N.gather.output [Linear] x8: in [(2, 10, 4, 256)]  -> (2, 10, 4, 256)
+row.layers.N.gather [Attention] x8: in [(2, 10, 4, 256), (2, 10, 9, 256)]  -> (2, 10, 4, 256)
+row.layers.N.broadcast_norm [RMSNorm] x9: in [(2, 10, 9, 256)]  -> (2, 10, 9, 256)
+row.layers.N.broadcast.scaling.length.0 [Linear] x8: in [(1, 1)]  -> (1, 64)
+row.layers.N.broadcast.scaling.length.1 [GELU] x8: in [(1, 64)]  -> (1, 64)
+row.layers.N.broadcast.scaling.length.2 [Linear] x8: in [(1, 64)]  -> (1, 256)
+row.layers.N.broadcast.scaling.length [Sequential] x8: in [(1, 1)]  -> (1, 256)
+row.layers.N.broadcast.scaling.content.0 [Linear] x8: in [(20, 8, 9, 32)]  -> (20, 8, 9, 64)
+row.layers.N.broadcast.scaling.content.1 [GELU] x8: in [(20, 8, 9, 64)]  -> (20, 8, 9, 64)
+row.layers.N.broadcast.scaling.content.2 [Linear] x8: in [(20, 8, 9, 64)]  -> (20, 8, 9, 32)
+row.layers.N.broadcast.scaling.content [Sequential] x8: in [(20, 8, 9, 32)]  -> (20, 8, 9, 32)
+row.layers.N.broadcast.scaling [QueryScale] x8: in [(20, 8, 9, 32), 'int']  -> (20, 8, 9, 32)
+row.layers.N.broadcast.output [Linear] x8: in [(2, 10, 9, 256)]  -> (2, 10, 9, 256)
+row.layers.N.broadcast [Attention] x8: in [(2, 10, 9, 256), (2, 10, 4, 256)] {'full_query_count': 'NoneType'} -> (2, 10, 9, 256)
+row.layers.N.feedforward_norm [RMSNorm] x8: in [(2, 10, 4, 256)]  -> (2, 10, 4, 256)
+row.layers.N.feedforward.value [Linear] x8: in [(2, 10, 4, 256)]  -> (2, 10, 4, 512)
+row.layers.N.feedforward.gate [Linear] x8: in [(2, 10, 4, 256)]  -> (2, 10, 4, 512)
+row.layers.N.feedforward.output [Linear] x8: in [(2, 10, 4, 512)]  -> (2, 10, 4, 256)
+row.layers.N.feedforward [FeedForward] x8: in [(2, 10, 4, 256)]  -> (2, 10, 4, 256)
+row.layers.N [RowLayer] x8: in [(2, 10, 4, 256), (2, 10, 5, 256)] {'packed': 'bool'} -> (2, 10, 9, 256)
+row.output_norm [RMSNorm] x1: in [(2, 10, 4, 256)]  -> (2, 10, 4, 256)
+prediction.target.projection [Linear] x1: in [(2, 7, 10)]  -> (2, 7, 1024)
+prediction.target [TargetEmbedding] x1: in [(2, 7)]  -> (2, 7, 1024)
+prediction.layers.N.attention_norm [RMSNorm] x25: in [(2, 10, 1024)]  -> (2, 10, 1024)
+prediction.layers.N.attention.scaling.length.0 [Linear] x24: in [(1, 1)]  -> (1, 64)
+prediction.layers.N.attention.scaling.length.1 [GELU] x24: in [(1, 64)]  -> (1, 64)
+prediction.layers.N.attention.scaling.length.2 [Linear] x24: in [(1, 64)]  -> (1, 1024)
+prediction.layers.N.attention.scaling.length [Sequential] x24: in [(1, 1)]  -> (1, 1024)
+prediction.layers.N.attention.scaling.content.0 [Linear] x24: in [(2, 8, 10, 128)]  -> (2, 8, 10, 64)
+prediction.layers.N.attention.scaling.content.1 [GELU] x24: in [(2, 8, 10, 64)]  -> (2, 8, 10, 64)
+prediction.layers.N.attention.scaling.content.2 [Linear] x24: in [(2, 8, 10, 64)]  -> (2, 8, 10, 128)
+prediction.layers.N.attention.scaling.content [Sequential] x24: in [(2, 8, 10, 128)]  -> (2, 8, 10, 128)
+prediction.layers.N.attention.scaling [QueryScale] x24: in [(2, 8, 10, 128), 'int']  -> (2, 8, 10, 128)
+prediction.layers.N.attention.output [Linear] x24: in [(2, 10, 1024)]  -> (2, 10, 1024)
+prediction.layers.N.feedforward_norm [RMSNorm] x24: in [(2, 10, 1024)]  -> (2, 10, 1024)
+prediction.layers.N.feedforward.value [Linear] x24: in [(2, 10, 1024)]  -> (2, 10, 2048)
+prediction.layers.N.feedforward.gate [Linear] x24: in [(2, 10, 1024)]  -> (2, 10, 2048)
+prediction.layers.N.feedforward.output [Linear] x24: in [(2, 10, 2048)]  -> (2, 10, 1024)
+prediction.layers.N.feedforward [FeedForward] x24: in [(2, 10, 1024)]  -> (2, 10, 1024)
+prediction.layers.N [AttentionLayer] x24: in [(2, 10, 1024)] {'context_rows': 'int', 'weights': 'NoneType'} -> (2, 10, 1024)
+prediction [PredictionBlock] x1: in [(2, 10, 1024)] {'context_rows': 'int', 'weights': 'NoneType'} -> (2, 3, 1024)
+prediction.head.normalize [RMSNorm] x1: in [(2, 3, 1024)]  -> (2, 3, 1024)
+prediction.head.hidden [Linear] x1: in [(2, 3, 1024)]  -> (2, 3, 2048)
+prediction.head.output [Linear] x1: in [(2, 3, 2048)]  -> (2, 3, 10)
+prediction.head [Head] x1: in [(2, 3, 1024)]  -> (2, 3, 10)
+
+## Parameters (N = any layer index; count = repeats)
+feature_embedding.frequencies: (1, 16) float32 x1
+feature_embedding.rank_frequencies: (1, 4) float32 x1
+feature_embedding.missing: (1, 256) float32 x1
+feature_embedding.projection.weight: (256, 41) float32 x1
+feature_embedding.projection.bias: (256,) float32 x1
+feature_embedding.target.projection.weight: (256, 10) float32 x1
+feature_embedding.target.projection.bias: (256,) float32 x1
+columns.layers.N.latents: (256, 256) float32 x8
+columns.layers.N.gather.attention.projection.weight: (768, 256) float32 x8
+columns.layers.N.gather.attention.projection.bias: (768,) float32 x8
+columns.layers.N.gather.attention.output.weight: (256, 256) float32 x8
+columns.layers.N.gather.attention.output.bias: (256,) float32 x8
+columns.layers.N.gather.attention.scaling.length.0.weight: (64, 1) float32 x8
+columns.layers.N.gather.attention.scaling.length.0.bias: (64,) float32 x8
+columns.layers.N.gather.attention.scaling.length.2.weight: (256, 64) float32 x8
+columns.layers.N.gather.attention.scaling.length.2.bias: (256,) float32 x8
+columns.layers.N.gather.attention.scaling.content.0.weight: (64, 64) float32 x8
+columns.layers.N.gather.attention.scaling.content.0.bias: (64,) float32 x8
+columns.layers.N.gather.attention.scaling.content.2.weight: (64, 64) float32 x8
+columns.layers.N.gather.attention.scaling.content.2.bias: (64,) float32 x8
+columns.layers.N.gather.feedforward.value.weight: (512, 256) float32 x8
+columns.layers.N.gather.feedforward.value.bias: (512,) float32 x8
+columns.layers.N.gather.feedforward.gate.weight: (512, 256) float32 x8
+columns.layers.N.gather.feedforward.gate.bias: (512,) float32 x8
+columns.layers.N.gather.feedforward.output.weight: (256, 512) float32 x8
+columns.layers.N.gather.feedforward.output.bias: (256,) float32 x8
+columns.layers.N.gather.attention_norm.weight: (256,) float32 x8
+columns.layers.N.gather.feedforward_norm.weight: (256,) float32 x8
+columns.layers.N.broadcast.attention.projection.weight: (768, 256) float32 x8
+columns.layers.N.broadcast.attention.projection.bias: (768,) float32 x8
+columns.layers.N.broadcast.attention.output.weight: (256, 256) float32 x8
+columns.layers.N.broadcast.attention.output.bias: (256,) float32 x8
+columns.layers.N.broadcast.feedforward.value.weight: (512, 256) float32 x8
+columns.layers.N.broadcast.feedforward.value.bias: (512,) float32 x8
+columns.layers.N.broadcast.feedforward.gate.weight: (512, 256) float32 x8
+columns.layers.N.broadcast.feedforward.gate.bias: (512,) float32 x8
+columns.layers.N.broadcast.feedforward.output.weight: (256, 512) float32 x8
+columns.layers.N.broadcast.feedforward.output.bias: (256,) float32 x8
+columns.layers.N.broadcast.attention_norm.weight: (256,) float32 x8
+columns.layers.N.broadcast.feedforward_norm.weight: (256,) float32 x8
+row.latents: (4, 256) float32 x1
+row.layers.N.gather.projection.weight: (768, 256) float32 x8
+row.layers.N.gather.projection.bias: (768,) float32 x8
+row.layers.N.gather.output.weight: (256, 256) float32 x8
+row.layers.N.gather.output.bias: (256,) float32 x8
+row.layers.N.gather.scaling.length.0.weight: (64, 1) float32 x8
+row.layers.N.gather.scaling.length.0.bias: (64,) float32 x8
+row.layers.N.gather.scaling.length.2.weight: (256, 64) float32 x8
+row.layers.N.gather.scaling.length.2.bias: (256,) float32 x8
+row.layers.N.gather.scaling.content.0.weight: (64, 32) float32 x8
+row.layers.N.gather.scaling.content.0.bias: (64,) float32 x8
+row.layers.N.gather.scaling.content.2.weight: (32, 64) float32 x8
+row.layers.N.gather.scaling.content.2.bias: (32,) float32 x8
+row.layers.N.broadcast.projection.weight: (768, 256) float32 x8
+row.layers.N.broadcast.projection.bias: (768,) float32 x8
+row.layers.N.broadcast.output.weight: (256, 256) float32 x8
+row.layers.N.broadcast.output.bias: (256,) float32 x8
+row.layers.N.broadcast.scaling.length.0.weight: (64, 1) float32 x8
+row.layers.N.broadcast.scaling.length.0.bias: (64,) float32 x8
+row.layers.N.broadcast.scaling.length.2.weight: (256, 64) float32 x8
+row.layers.N.broadcast.scaling.length.2.bias: (256,) float32 x8
+row.layers.N.broadcast.scaling.content.0.weight: (64, 32) float32 x8
+row.layers.N.broadcast.scaling.content.0.bias: (64,) float32 x8
+row.layers.N.broadcast.scaling.content.2.weight: (32, 64) float32 x8
+row.layers.N.broadcast.scaling.content.2.bias: (32,) float32 x8
+row.layers.N.feedforward.value.weight: (512, 256) float32 x8
+row.layers.N.feedforward.value.bias: (512,) float32 x8
+row.layers.N.feedforward.gate.weight: (512, 256) float32 x8
+row.layers.N.feedforward.gate.bias: (512,) float32 x8
+row.layers.N.feedforward.output.weight: (256, 512) float32 x8
+row.layers.N.feedforward.output.bias: (256,) float32 x8
+row.layers.N.gather_norm.weight: (256,) float32 x8
+row.layers.N.broadcast_norm.weight: (256,) float32 x8
+row.layers.N.feedforward_norm.weight: (256,) float32 x8
+row.output_norm.weight: (256,) float32 x1
+prediction.layers.N.attention.projection.weight: (3072, 1024) float32 x24
+prediction.layers.N.attention.projection.bias: (3072,) float32 x24
+prediction.layers.N.attention.output.weight: (1024, 1024) float32 x24
+prediction.layers.N.attention.output.bias: (1024,) float32 x24
+prediction.layers.N.attention.scaling.length.0.weight: (64, 1) float32 x24
+prediction.layers.N.attention.scaling.length.0.bias: (64,) float32 x24
+prediction.layers.N.attention.scaling.length.2.weight: (1024, 64) float32 x24
+prediction.layers.N.attention.scaling.length.2.bias: (1024,) float32 x24
+prediction.layers.N.attention.scaling.content.0.weight: (64, 128) float32 x24
+prediction.layers.N.attention.scaling.content.0.bias: (64,) float32 x24
+prediction.layers.N.attention.scaling.content.2.weight: (128, 64) float32 x24
+prediction.layers.N.attention.scaling.content.2.bias: (128,) float32 x24
+prediction.layers.N.feedforward.value.weight: (2048, 1024) float32 x24
+prediction.layers.N.feedforward.value.bias: (2048,) float32 x24
+prediction.layers.N.feedforward.gate.weight: (2048, 1024) float32 x24
+prediction.layers.N.feedforward.gate.bias: (2048,) float32 x24
+prediction.layers.N.feedforward.output.weight: (1024, 2048) float32 x24
+prediction.layers.N.feedforward.output.bias: (1024,) float32 x24
+prediction.layers.N.attention_norm.weight: (1024,) float32 x24
+prediction.layers.N.feedforward_norm.weight: (1024,) float32 x24
+prediction.target.projection.weight: (1024, 10) float32 x1
+prediction.target.projection.bias: (1024,) float32 x1
+prediction.head.normalize.weight: (1024,) float32 x1
+prediction.head.hidden.weight: (2048, 1024) float32 x1
+prediction.head.hidden.bias: (2048,) float32 x1
+prediction.head.output.weight: (10, 2048) float32 x1
+prediction.head.output.bias: (10,) float32 x1
+
+total parameters: 275,037,982

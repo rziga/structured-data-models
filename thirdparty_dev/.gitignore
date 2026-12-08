@@ -1,0 +1,7 @@
+/*
+!/.gitignore
+!/causilo/
+/causilo/code/
+/causilo/weights/
+__pycache__/
+!/causilo/refs/*.pt
